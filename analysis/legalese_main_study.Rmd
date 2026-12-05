@@ -1,0 +1,546 @@
+---
+title: "Could AI make legalese comprehensible to the public? Part II. Main study"
+author: "Mina Lee"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    code_folding: hide
+    fig_height: 5
+    fig_width: 6
+    toc: yes
+    toc_float: yes
+  pdf_document:
+    toc: yes
+always_allow_html: yes
+---
+
+```{r setup, include = F}
+library(tidyverse)
+library(scales)
+library(here)
+library(knitr)
+library(ggbeeswarm)
+```
+
+```{r set-constants, include = F}
+# Set style
+theme_set(theme_bw())
+
+# Set paths
+data_dir <- here("data")
+
+# Select a subset of passages and questions for the main study
+selected_passages_and_questions <- tribble(
+  ~passage_id, ~question_id,
+  6,           81,
+  6,           82,
+  6,           83,
+  6,           84,
+  6,           85,
+  6,           86,
+  6,           87,
+  6,           89,
+  6,           90,
+  7,           93,
+  7,           95,
+  7,           96,
+  7,           97,
+  7,           98,
+  7,           101,
+  7,           102,
+  7,           103,
+  7,           104,
+  8,           106,
+  8,           107,
+  8,           108,
+  8,           109,
+  8,           110,
+  8,           112,
+  8,           113,
+  8,           115,
+  8,           116
+) %>%
+  mutate(
+    passage_id  = fct_inseq(as.character(passage_id)),
+    question_id = fct_inseq(as.character(question_id))
+  )
+```
+
+# Data
+
+### Read the dataset from Martinez, Mollica, & Gibson (2022)
+
+This dataset contains passages and test items, along with participant responses from two conditions (Ctrl and Human-Simplified). The main study uses it to map each test item to its passage.
+
+```{r martinez-data}
+# The responses from Martinez, Mollica, & Gibson (2022) are not redistributed
+# in this repository. Download d_recognition.csv from https://osf.io/xcqd9
+# (see README.md) and save it under the name below.
+martinez_file <- here(data_dir, "martinez-original-d_recognition.csv")
+if (!file.exists(martinez_file)) {
+  stop("Missing ", martinez_file, ". See README.md for the download step.")
+}
+
+# Map each test item to its passage
+martinez_questions <- read_csv(martinez_file, show_col_types = FALSE) %>%
+  distinct(
+    passage_id  = as.character(StoryID),
+    question_id = as.character(ItemID)
+  )
+```
+
+### Read the data we collected in the main study
+
+```{r data-read, warning = FALSE}
+
+# Read all responses. Empty cells in numeric and timestamp columns raise a
+# parsing warning and are read as NA.
+ours_responses <- read_csv(
+  here(data_dir, "ours-main_study.csv"),
+  na = "-1",
+  show_col_types = FALSE
+) %>%
+  mutate(
+    condition = recode(
+      condition,
+      "legalese"         = "Ctrl",
+      "legalese-lm"      = "LLM-Chat",
+      "simplehuman"      = "Human-Simplified",
+      "simplemachine"    = "LLM-Simplified",
+      "simplemachine-ic" = "Enhanced-LLM-Simplified"
+    ),
+    condition = factor(
+      condition,
+      levels = c(
+        "Ctrl",
+        "LLM-Chat",
+        "LLM-Simplified",
+        "Enhanced-LLM-Simplified",
+        "Human-Simplified"
+      )
+    )
+  )
+```
+
+##### Filter the data
+
+From 1,483 participants, we ended up with 1,465 participants after removing those who completed the study in less than 5 minutes (9 participants) and those who had incomplete entries (6 participants) or corrupted data (3 participants), perhaps due to refreshing the browser mid-experiment.
+
+```{r data-filter}
+# Filter out participants and print dimensions at each filtering step
+tidydim <- function(x, filter_name) {
+  cat(filter_name, dim(x), "\n")
+  invisible(x)
+}
+
+# Thresholds for filtering
+num_elapsed_time_threshold <- 5  # minutes
+
+ours_responses <- ours_responses %>%
+  mutate(
+    elapsed_time = as.numeric(elapsed_time),
+    num_correct  = quiz_0_num_correct + quiz_1_num_correct + quiz_2_num_correct
+  ) %>%
+  tidydim("All:  ") %>%
+  filter(!is.na(elapsed_time), !is.na(num_correct)) %>%
+  tidydim("Complete: ") %>%
+  filter(elapsed_time >= num_elapsed_time_threshold) %>%
+  tidydim("Time: ") %>%
+  filter(passage_0 != passage_1, passage_0 != passage_2, passage_1 != passage_2) %>%
+  tidydim("Distinct passages: ")
+```
+
+##### Process the data
+
+```{r data-process}
+# Extract passages
+ours_passages <- ours_responses %>%
+  select(
+    worker_id,
+    matches("(passage)_")
+  ) %>%
+  pivot_longer(
+    names_to = "order",
+    values_to = "passage_id",
+    matches("(passage_)"),
+    values_transform = as.character
+  ) %>%
+  mutate(
+    order      = gsub("passage_", "", order),
+    passage_id = gsub('-passage', '', passage_id)
+  )
+
+# Create long dataframe of answers
+ours_answers <- ours_responses %>%
+  select(
+    worker_id,
+    condition,
+    matches("_(is_correct)")
+  ) %>%
+  pivot_longer(
+    names_to       = "variable",
+    values_to      = "value",
+    matches("_(is_correct)"),
+    values_transform = as.character
+  ) %>%
+  mutate(
+    question_id = gsub("_is_correct", "", variable)
+  ) %>%
+  left_join(
+    martinez_questions,
+    by = join_by(question_id)
+  ) %>%
+  left_join(
+    ours_passages,
+    by = join_by(worker_id, passage_id)
+  ) %>%
+  mutate(
+    passage_id  = fct_inseq(passage_id),
+    question_id = fct_inseq(question_id)
+  )
+
+ours_answers <- na.omit(ours_answers)
+
+ours_answers <- semi_join(
+  ours_answers,
+  selected_passages_and_questions,
+  by = c("passage_id", "question_id")
+)
+```
+
+
+# Descriptive statistics
+
+### Number of participants
+
+```{r desc-condition}
+# Check number of participants in each condition
+condition_counts <- ours_responses %>%
+  count(condition) %>%
+  mutate(frac = n / sum(n))
+
+condition_counts %>%
+  kable()
+
+# Perform a chi-square test to see if participants are evenly distributed across conditions
+chisq.test(condition_counts$n)
+```
+
+### Use of chatbot
+
+```{r desc-perc-use}
+chat_data <- ours_responses %>%
+  filter(condition == "LLM-Chat") %>%
+  mutate(
+    chat_0_used = ifelse(chat_0_num_queries > 0, 1, 0),
+    chat_1_used = ifelse(chat_1_num_queries > 0, 1, 0),
+    chat_2_used = ifelse(chat_2_num_queries > 0, 1, 0)
+  ) %>%
+  select(worker_id, condition, chat_0_used, chat_1_used, chat_2_used)
+
+summary_data <- chat_data %>%
+  group_by(condition) %>%
+  summarize(
+    total_participants = n(),
+    perc_chat_0_used   = mean(chat_0_used),
+    perc_chat_1_used   = mean(chat_1_used),
+    perc_chat_2_used   = mean(chat_2_used)
+  )
+
+summary_data %>%
+  kable()
+```
+
+```{r desc-num-use}
+chat_data <- ours_responses %>%
+  filter(condition == "LLM-Chat") %>%
+  select(worker_id, condition, chat_0_num_queries, chat_1_num_queries, chat_2_num_queries) 
+
+summary_data <- chat_data %>%
+  group_by(condition) %>%
+  summarize(
+    total_participants  = n(),
+    avg_num_chat_0_used = mean(chat_0_num_queries),
+    avg_num_chat_1_used = mean(chat_1_num_queries),
+    avg_num_chat_2_used = mean(chat_2_num_queries),
+  )
+
+summary_data %>%
+  kable()
+```
+
+### Elapsed time
+
+```{r desc-elapsed-time}
+plot_data <- ours_responses %>%
+  mutate(elapsed_time = as.numeric(elapsed_time)) %>%
+  group_by(condition) %>%
+  summarize(
+    median_time = median(elapsed_time),
+    mean_time   = mean(elapsed_time, na.rm = TRUE),
+    se         = sd(elapsed_time) / sqrt(n()),
+    count      = n()
+  )
+
+plot_data %>%
+  kable()
+
+ours_responses %>%
+  mutate(elapsed_time = as.numeric(elapsed_time)) %>%
+  ggplot(aes(x = elapsed_time)) +
+  geom_histogram(aes(fill = condition)) +
+  geom_vline(
+    data     = plot_data,
+    aes(xintercept = median_time),
+    linetype = "dashed"
+  ) +
+  facet_grid(condition ~ .) +
+  labs(
+    x        = "Time (minutes)",
+    y        = "Number of participants",
+    title    = "Time to complete experiment by condition (Main study)",
+    subtitle = "Dashed lines show medians"
+  )
+```
+
+# Test performance
+
+### Plot performance
+
+```{r ours-performance, fig.width=8, fig.height=4}
+
+# Compute accuracy
+ours_accuracy_all <- ours_answers %>%
+  filter(grepl("is_correct", variable)) %>%
+  mutate(value = as.numeric(value)) %>%
+  group_by(worker_id, condition) %>%
+  summarize(
+    num_questions = n(),
+    num_correct   = sum(value, na.rm = TRUE),
+    frac_correct  = mean(value, na.rm = TRUE)
+  )
+
+# Average over workers
+ours_accuracy_avg <- ours_accuracy_all %>%
+  group_by(condition) %>%
+  summarize(
+    mean_frac_correct = mean(frac_correct, na.rm = TRUE),
+    se                = sqrt(var(frac_correct)/n()),
+    count             = n()
+  )
+
+# Print as a table
+ours_accuracy_avg %>%
+  kable()
+
+# Plot it (full version)
+ours_accuracy_avg %>%
+  ggplot(aes(x = condition, y = mean_frac_correct, color = condition)) +
+  geom_pointrange(
+    aes(
+      ymin = mean_frac_correct - se,
+      ymax = mean_frac_correct + se
+    )
+  ) +
+  geom_quasirandom(
+    data  = ours_accuracy_all,
+    aes(x = condition, y = frac_correct),
+    alpha = 0.25
+  ) +
+  scale_y_continuous(
+    label = percent,
+    lim   = c(0, 1)
+  ) +
+  theme(legend.position = "none") +
+  labs(
+    x        = "",
+    y        = "Percent correct",
+    title    = "Test performance (Main study)",
+    subtitle = "Error bars are +/- one standard error on the mean"
+  )
+
+# Plot it (simple version)
+ours_accuracy_avg %>%
+  ggplot(aes(x = condition, y = mean_frac_correct, color = condition)) +
+  geom_pointrange(
+    aes(
+      ymin = mean_frac_correct - se,
+      ymax = mean_frac_correct + se
+    )
+  ) +
+  scale_y_continuous(
+    label = percent,
+    lim   = c(0.525, 0.625)
+  ) +
+  theme(legend.position = "none") +
+  labs(
+    x        = "",
+    y        = "Percent correct",
+    title    = "Test performance (Main study)",
+    subtitle = "Error bars are +/- one standard error on the mean"
+  )
+```
+
+### Compute percentile
+
+```{r percentile}
+# Calculate percentiles for mean_frac_correct using the distribution of
+# frac_correct in the Control condition
+
+# Create a function to compute percentile
+compute_percentile <- function(mean_value, score_distribution) {
+  ecdf(score_distribution)(mean_value) * 100
+}
+
+# Rank each condition's mean within the distribution of Control scores
+control_scores <- ours_accuracy_all %>%
+  filter(condition == "Ctrl") %>%
+  pull(frac_correct)
+
+percentiles <- ours_accuracy_avg %>%
+  rowwise() %>%
+  mutate(
+    percentile = compute_percentile(mean_frac_correct, control_scores)
+  ) %>%
+  ungroup()
+
+# View the updated data with percentiles
+percentiles %>%
+  select(condition, mean_frac_correct, se, percentile) %>%
+  print()
+```
+
+
+
+# Main analysis
+
+Because every participant will receive a test consisting of the same passages and questions, we will use simple two-sample t-tests to compare differences in the mean test score (i.e. the number of correct items per person out of 27 expressed as a proportion) across pairs of conditions. All of our tests will use a significance level of 0.05. We pre-registered the one-tailed tests out of power and budget considerations. 
+
+```{r main-analysis}
+data <- ours_accuracy_all
+
+# Define a function to perform t-test and print results in a formatted manner
+perform_t_test <- function(data, condition1, condition2, alternative = NULL) {
+  group1 <- data %>% 
+    filter(condition == condition1) %>% 
+    pull(frac_correct)
+  
+  group2 <- data %>% 
+    filter(condition == condition2) %>% 
+    pull(frac_correct)
+  
+  if (is.null(alternative)) {
+    test_result <- t.test(group1, group2)
+    cat(sprintf("Two-tailed t-test results for %s vs %s:\n", condition1, condition2))
+  } else {
+    test_result <- t.test(group1, group2, alternative = alternative)
+    cat(sprintf("One-tailed t-test results for %s vs %s:\n", condition1, condition2))
+  }
+  
+  cat(sprintf(
+    "t(%.2f) = %.3f, p = %.5f\n",
+    test_result$parameter,
+    test_result$statistic[[1]],
+    test_result$p.value
+  ))
+  
+  cat(sprintf(
+    "95%% Confidence Interval: [%.3f, %.3f]\n", 
+    test_result$conf.int[1], 
+    test_result$conf.int[2]
+  ))
+  
+  # Calculate Cohen's d
+  pooled_sd <- sqrt(
+    ((length(group1) - 1) * var(group1) + (length(group2) - 1) * var(group2)) / 
+    (length(group1) + length(group2) - 2)
+  )
+  
+  cohen_d <- abs(mean(group1) - mean(group2)) / pooled_sd
+  cat(sprintf("Cohen's d = %.3f\n\n", cohen_d))
+  cat("\n")
+}
+
+# Perform one-tailed t-tests for all pairs of conditions
+perform_t_test(data, "Ctrl", "LLM-Chat", alternative = "less")
+perform_t_test(data, "Ctrl", "LLM-Simplified", alternative = "less")
+perform_t_test(data, "Ctrl", "Enhanced-LLM-Simplified", alternative = "less")
+perform_t_test(data, "Ctrl", "Human-Simplified", alternative = "less")
+```
+
+# Exploratory analysis
+
+### Two-tailed t-tests
+
+```{r exploratory-analysis}
+
+# Perform two-tailed t-tests for all pairs of conditions
+perform_t_test(data, "Ctrl", "LLM-Chat", alternative = NULL)
+perform_t_test(data, "Ctrl", "LLM-Simplified", alternative = NULL)
+perform_t_test(data, "Ctrl", "Enhanced-LLM-Simplified", alternative = NULL)
+perform_t_test(data, "Ctrl", "Human-Simplified", alternative = NULL)
+```
+
+### Order effect
+
+```{r order-effect-by-condition}
+# Compute accuracy
+ours_accuracy_order_all <- ours_answers %>%
+  filter(grepl("is_correct", variable)) %>%
+  mutate(value = as.numeric(value)) %>%
+  group_by(worker_id, order, condition) %>%
+  summarize(
+    num_questions = n(),
+    num_correct   = sum(value, na.rm = TRUE),
+    frac_correct  = mean(value, na.rm = TRUE)
+  )
+
+# Average over order and condition
+ours_accuracy_order_avg <- ours_accuracy_order_all %>%
+  group_by(order, condition) %>%
+  summarize(
+    mean_frac_correct = mean(frac_correct, na.rm = TRUE),
+    se               = sqrt(var(frac_correct)/n()),
+    count            = n()
+  )
+
+# Print as a table
+ours_accuracy_order_avg %>%
+  kable()
+
+# Plot it
+ours_accuracy_order_avg %>%
+  ggplot(aes(x = order, y = mean_frac_correct, color = condition)) +
+  geom_pointrange(
+    aes(
+      ymin = mean_frac_correct - se,
+      ymax = mean_frac_correct + se
+    )
+  ) +
+  geom_quasirandom(
+    data  = ours_accuracy_order_all,
+    aes(x = order, y = frac_correct),
+    alpha = 0.25
+  ) +
+  facet_grid(~ condition) +
+  scale_y_continuous(
+    labels = percent,
+    limits = c(0, 1)
+  ) +
+  theme(legend.position = "none") +
+  labs(
+    x        = "",
+    y        = "Percent correct",
+    title    = "Test performance (Main study)",
+    subtitle = "Error bars are +/- one standard error on the mean"
+  )
+```
+
+
+# R session information
+
+For reproducibility purposes
+
+```{r session-info}
+sessionInfo()
+```

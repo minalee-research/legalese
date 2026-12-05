@@ -1,0 +1,14 @@
+# Data from Martinez, Mollica, & Gibson (2022) is not redistributed here.
+# Download it from OSF (see README.md).
+data/martinez-*.csv
+
+# Knitted output (the HTML versions of the notebooks are tracked)
+analysis/*.pdf
+analysis/*_files/
+figures/
+
+# R and OS files
+.Rhistory
+.RData
+.Rproj.user/
+.DS_Store

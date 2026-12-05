@@ -1,0 +1,439 @@
+---
+title: "Could AI make legalese comprehensible to the public? Part I. Initial study"
+author: "Mina Lee"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    code_folding: hide
+    fig_height: 5
+    fig_width: 6
+    toc: yes
+    toc_float: yes
+  pdf_document:
+    toc: yes
+always_allow_html: yes
+---
+
+```{r setup, include = F}
+library(tidyverse)
+library(scales)
+library(here)
+library(knitr)
+library(ggbeeswarm)
+library(lmerTest)
+library(emmeans)
+library(optimx)
+```
+
+```{r set-constants, include = F}
+# Set style
+theme_set(theme_bw())
+
+# Set paths
+data_dir <- here("data")
+
+# Condition names
+conditions <- tribble(
+  ~use_chat, ~select_passage, ~condition,
+  FALSE,     "legalese",      "Control",
+  TRUE,      "legalese",      "LLM-Chat",
+  FALSE,     "simplehuman",   "Human-Simplified"
+) %>%
+  mutate(condition = factor(condition, levels = condition))
+```
+
+# Data
+
+### Read the dataset from Martinez, Mollica, & Gibson (2022)
+
+This dataset contains passages and test items, along with participant responses from two conditions (Ctrl and Human-Simplified).
+
+```{r martinez-data}
+# The responses from Martinez, Mollica, & Gibson (2022) are not redistributed
+# in this repository. Download d_recognition.csv from https://osf.io/xcqd9
+# (see README.md) and save it under the name below.
+martinez_file <- here(data_dir, "martinez-original-d_recognition.csv")
+if (!file.exists(martinez_file)) {
+  stop("Missing ", martinez_file, ". See README.md for the download step.")
+}
+
+# The OSF file scores every response to item 49 as incorrect, so we score the
+# keyed answer to that item as correct
+martinez_raw <- read_csv(martinez_file, show_col_types = FALSE) %>%
+  mutate(
+    RecogAcc = ifelse(
+      ItemID == 49 & Response == "No because there was not previous approval from Owner",
+      1,
+      RecogAcc
+    )
+  )
+
+# Map each test item to its passage
+martinez_questions <- martinez_raw %>%
+  distinct(
+    passage_id  = as.character(StoryID),
+    question_id = as.character(ItemID)
+  )
+
+# Read all responses
+martinez_responses <- martinez_raw %>%
+  mutate(
+    worker_id   = Participant,
+    passage_id  = as.character(StoryID),
+    question_id = as.character(ItemID),
+    variable    = paste0(ItemID, "_is_correct"),
+    value       = RecogAcc,
+    condition   = ifelse(Condition == "Legalese", "Control", "Human-Simplified")
+  ) %>%
+  select(
+    worker_id,
+    passage_id,
+    question_id,
+    variable,
+    value,
+    condition
+  ) %>%
+  mutate(
+    passage_id  = fct_inseq(passage_id),
+    question_id = fct_inseq(question_id)
+  )
+
+```
+
+
+### Read the data we collected in the initial study
+
+```{r data-read}
+# Read all responses
+ours_responses <- read_csv(
+  here(data_dir, "ours-initial_study.csv"),
+  na = c("-1", ""),
+  show_col_types = FALSE
+) %>%
+  left_join(conditions, by = join_by(use_chat, select_passage))
+```
+
+##### Filter the data
+
+
+
+```{r data-filter}
+#We found that 240 rows in original answers from the Martinez paper are duplicates
+#We will remove them to have a clean martinez_responses. Goes from 9415 to 9175 rows
+#remove 
+martinez_responses = martinez_responses %>% filter(!duplicated(martinez_responses))
+```
+##### Process the data
+
+```{r data-process}
+# Extract passages
+ours_passages <- ours_responses %>%
+  select(
+    worker_id,
+    matches("(passage)_")
+  ) %>%
+  pivot_longer(
+    names_to = "order",
+    values_to = "passage_id",
+    matches("(passage_)"),
+    values_transform = as.character
+  ) %>%
+  mutate(
+    order      = gsub("passage_", "", order),
+    passage_id = gsub("-legalese", "", passage_id),
+    passage_id = gsub("-simple-human", "", passage_id)
+  )
+
+# Create long dataframe of answers
+ours_answers <- ours_responses %>%
+  select(
+    worker_id,
+    condition,
+    matches("_(is_correct)")
+  ) %>%
+  pivot_longer(
+    names_to       = "variable",
+    values_to      = "value",
+    matches("_(is_correct)"),
+    values_transform = as.character
+  ) %>%
+  mutate(
+    question_id = gsub("_is_correct", "", variable)
+  ) %>%
+  left_join(
+    martinez_questions,
+    by = join_by(question_id)
+  ) %>%
+  left_join(
+    ours_passages,
+    by = join_by(worker_id, passage_id)
+  ) %>%
+  mutate(
+    passage_id  = fct_inseq(passage_id),
+    question_id = fct_inseq(question_id)
+  )
+
+ours_answers <- na.omit(ours_answers)
+```
+
+# Test performance
+
+### Plot performance for Martinez, Mollica, & Gibson (2022)
+
+```{r martinez-performance}
+# Compute accuracy
+martinez_accuracy_all <- martinez_responses %>%
+  filter(grepl("is_correct", variable)) %>%
+  mutate(value = as.numeric(value)) %>%
+  group_by(worker_id, condition) %>%
+  summarize(
+    num_questions = n(),
+    num_correct   = sum(value, na.rm = TRUE),
+    frac_correct  = mean(value, na.rm = TRUE)
+  )
+
+# Average over workers
+martinez_accuracy_avg <- martinez_accuracy_all %>%
+  group_by(condition) %>%
+  summarize(
+    mean_frac_correct = mean(frac_correct, na.rm = TRUE),
+    se                = sqrt(mean_frac_correct * (1 - mean_frac_correct)) / sqrt(n()),
+    count             = n()
+  )
+
+# Print as a table
+martinez_accuracy_avg %>%
+  kable()
+
+# Plot it
+martinez_accuracy_avg %>%
+  ggplot(aes(x = condition, y = mean_frac_correct, color = condition)) +
+  geom_pointrange(
+    aes(
+      ymin = mean_frac_correct - se,
+      ymax = mean_frac_correct + se
+    )
+  ) +
+  geom_quasirandom(
+    data  = martinez_accuracy_all,
+    aes(x = condition, y = frac_correct),
+    alpha = 0.25
+  ) +
+  scale_y_continuous(
+    label = percent,
+    lim   = c(0, 1)
+  ) +
+  theme(legend.position = "none") +
+  labs(
+    x        = "",
+    y        = "Percent correct",
+    title    = "Test performance (Martinez, Mollica, & Gibson (2022))",
+    subtitle = "Error bars are +/- one standard error on the mean"
+  )
+```
+
+### Plot performance for ours
+
+```{r ours-performance}
+#NOTE: These plots are exploratory because they aren't based on 
+#mixed models
+# Compute accuracy
+ours_accuracy_all <- ours_answers %>%
+  filter(grepl("is_correct", variable)) %>%
+  mutate(value = as.numeric(value)) %>%
+  group_by(worker_id, condition) %>%
+  summarize(
+    num_questions = n(),
+    num_correct   = sum(value, na.rm = TRUE),
+    frac_correct  = mean(value, na.rm = TRUE)
+  )
+
+# Average over workers
+ours_accuracy_avg <- ours_accuracy_all %>%
+  group_by(condition) %>%
+  summarize(
+    mean_frac_correct = mean(frac_correct, na.rm = TRUE),
+    se                = sqrt(mean_frac_correct * (1 - mean_frac_correct)) / sqrt(n()),
+    count             = n()
+  )
+
+# Print as a table
+ours_accuracy_avg %>%
+  kable()
+
+# Plot it
+ours_accuracy_avg %>%
+  ggplot(aes(x = condition, y = mean_frac_correct, color = condition)) +
+  geom_pointrange(
+    aes(
+      ymin = mean_frac_correct - se,
+      ymax = mean_frac_correct + se
+    )
+  ) +
+  geom_quasirandom(
+    data  = ours_accuracy_all,
+    aes(x = condition, y = frac_correct),
+    alpha = 0.25
+  ) +
+  scale_y_continuous(
+    label = percent,
+    lim   = c(0, 1)
+  ) +
+  theme(legend.position = "none") +
+  labs(
+    x        = "",
+    y        = "Percent correct",
+    title    = "Test performance (Initial study)",
+    subtitle = "Error bars are +/- one standard error on the mean"
+  )
+```
+
+# Main analysis
+
+### Fit a mixed-effect logistic regression model
+
+```{r mixed-model-glmer}
+# Create the model data
+model_data <- ours_answers %>%
+  mutate(is_correct = value == 1)
+
+# Fit the model
+model <- glmer(
+  is_correct ~ condition + order + (1 | passage_id) + (1 | question_id) + (1 | worker_id),
+  data    = model_data,
+  family  = binomial,
+  control = glmerControl(
+    optimizer = "optimx",
+    optCtrl   = list(method = "nlminb")
+  )
+)
+
+# Summarize the model
+summary(model)
+```
+
+### Compute estimated marginal means
+
+```{r emm}
+(emm <- emmeans(model, "condition", type = "response"))
+
+emm %>%
+  data.frame() %>%
+  ggplot(aes(x = condition, y = prob, color = condition)) +
+  geom_pointrange(aes(
+    ymin = prob - SE,
+    ymax = prob + SE
+  )) +
+  scale_y_continuous(labels = percent) +
+  labs(
+    x        = "",
+    y        = "Estimated percent correct",
+    title    = "Estimated Marginal Means (Initial study)",
+    subtitle = "Bars: ± 1 SE\nModel: correct ~ condition + order + (1 | text ID) + (1 | question ID) + (1 | participant ID)"
+  ) +
+  theme(legend.position = "none")
+```
+
+### Primary hypothesis: Control vs. LLM-Chat
+
+```{r contrast-control-vs-llm}
+contrast(emm, 
+         list("Ctrl / LLM-Chat" = c(-1, 1, 0)),
+         type = "response")
+```
+### Primary hypothesis: Control vs. Human-Simplified
+
+```{r contrast-control-vs-simple}
+contrast(emm, 
+         list("Ctrl / Human-Simplified" = c(-1, 0, 1)),
+         type = "response")
+```
+
+### Additional contrast: Human-Simplified vs. LLM-Chat
+
+```{r contrast-simple-vs-llm}
+contrast(emm, 
+         list("LLM-Chat / Human-Simplified" = c(0, -1, 1)),
+         type = "response")
+```
+
+# Exploratory analysis
+
+### Order effect
+
+```{r order-effect-by-condition}
+# Compute accuracy
+ours_accuracy_order_all <- ours_answers %>%
+  filter(grepl("is_correct", variable)) %>%
+  mutate(value = as.numeric(value)) %>%
+  group_by(worker_id, order, condition) %>%
+  summarize(
+    num_questions = n(),
+    num_correct   = sum(value, na.rm = TRUE),
+    frac_correct  = mean(value, na.rm = TRUE)
+  )
+
+# Average over order and condition
+ours_accuracy_order_avg <- ours_accuracy_order_all %>%
+  group_by(order, condition) %>%
+  summarize(
+    mean_frac_correct = mean(frac_correct, na.rm = TRUE),
+    se               = sqrt(mean_frac_correct * (1 - mean_frac_correct)) / sqrt(n()),
+    count            = n()
+  )
+
+# Print as a table
+ours_accuracy_order_avg %>%
+  kable()
+
+# Plot it
+ours_accuracy_order_avg %>%
+  ggplot(aes(x = order, y = mean_frac_correct, color = condition)) +
+  geom_pointrange(
+    aes(
+      ymin = mean_frac_correct - se,
+      ymax = mean_frac_correct + se
+    )
+  ) +
+  geom_quasirandom(
+    data  = ours_accuracy_order_all,
+    aes(x = order, y = frac_correct),
+    alpha = 0.25
+  ) +
+  facet_grid(~ condition) +
+  scale_y_continuous(
+    labels = percent,
+    limits = c(0, 1)
+  ) +
+  theme(legend.position = "none") +
+  labs(
+    x        = "",
+    y        = "Percent correct",
+    title    = "Test performance (Initial study)",
+    subtitle = "Error bars are +/- one standard error on the mean"
+  )
+```
+
+### Dropout in the LLM-Chat condition
+
+```{r condition-check}
+# Check number of participants in each condition
+condition_counts <- ours_responses %>%
+  count(condition) %>%
+  mutate(frac = n / sum(n))
+
+# Display the counts
+condition_counts %>%
+  kable()
+
+# Perform a chi-square test to see if participants are evenly distributed across conditions
+chisq.test(condition_counts$n)
+```
+
+# R session information
+
+For reproducibility purposes
+
+```{r session-info}
+sessionInfo()
+```
